@@ -1,0 +1,19 @@
+#!/bin/bash
+BUNDLE_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
+
+# Use the macOS framework Python so Tkinter can create a proper window
+PYTHON="/Library/Frameworks/Python.framework/Versions/Current/bin/python3"
+if [ ! -x "$PYTHON" ]; then
+    PYTHON="/usr/bin/env python3"
+fi
+
+# Launch the app and bring it to the foreground
+"$PYTHON" "$BUNDLE_DIR/BT Labels App.py" &
+APP_PID=$!
+
+# Give Python a moment to start, then activate it via AppleScript
+sleep 1
+osascript -e 'tell application "Python" to activate' 2>/dev/null || \
+osascript -e 'tell application "Python Launcher" to activate' 2>/dev/null || true
+
+wait $APP_PID

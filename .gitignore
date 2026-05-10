@@ -1,0 +1,34 @@
+# macOS
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Excel temp / lockfiles
+~$*.xlsm
+~$*.xlsx
+~$*.docx
+*.tmp
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+
+# Claude Code project state (user-specific)
+.claude/
+
+# Sample / client schedules — keep client data out of the repo
+Jackson Wang 2026 Distro Schedule.xlsm
+
+# Generator output
+BT_Labels.csv
