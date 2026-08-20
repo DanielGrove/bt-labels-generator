@@ -473,10 +473,12 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
                 soca_b_used = True
             # Multiple channels share the same physical SOCA cable — emit only once
             # per unique (label, length) combination.
+            # B/O4 breakouts get 2 labels; full socapex cables get 4.
             key = (soca_name, soca_val)
             if key not in tgt_soca_seen:
                 tgt_soca_seen.add(key)
-                tgt_soca.append(make_entry(soca_name, soca_val, "SOCA", 4))
+                soca_qty = 2 if str(soca_val).strip().upper().startswith("B/O") else 4
+                tgt_soca.append(make_entry(soca_name, soca_val, "SOCA", soca_qty))
 
     # ── Orphan detection ─────────────────────────────────────────────────────
     # Orphan = section-level label defined but no channel produced a cable
