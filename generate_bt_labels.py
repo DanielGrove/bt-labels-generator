@@ -87,8 +87,9 @@ SKIP_CABLE_VALUES = {"SPLICE", "DIRECT", "N/A", "NONE"}
 # This corrects cases where Excel's default colors don't map well to BT colors.
 # Format: (source_R, source_G, source_B, bt_color_name, threshold)
 COLOR_OVERRIDES = [
-    (255, 194, 66, "DarkOrange", 50),   # Excel default orange → BT Goldenrod (~R240 G152 B55)
+    (255, 194,  66, "DarkOrange", 50),  # Excel default orange → BT Goldenrod (~R240 G152 B55)
     ( 57,  11, 186, "Blue",       50),  # deep purple-blue → plain Blue
+    (  0, 112, 192, "RoyalBlue",  50),  # Excel default blue → RoyalBlue (nearest-match lands on DarkCyan)
 ]
 
 
