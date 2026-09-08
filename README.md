@@ -32,9 +32,44 @@ A user-facing reference for filling in the schedule template lives in
 4. SOCA and TJ21 entries are deduplicated by `(label, length, color)`
    because multiple channels share one physical cable.
 5. Quantities: 3 per MC label, 4 per SOCA / TJ21 label, 2 per B/O4 breakout.
-6. Every run ends with a **color audit** in the log — each distinct cell
+6. **Ghost rows** — a cable value in a row whose LABEL cell is empty — are
+   not dropped. SOCA and TJ21 cables on such rows are named from the
+   block's section labels (SOCA A/B by circuit side, the TJ label) and take
+   the block color so they match their siblings; if the block has no color
+   at all they're offered as "unpainted" extras instead. MC cables can only
+   be named by the channel, so they're skipped. Every case is written to the
+   log as a `·` note under the sheet's line, as is anything that could not
+   be named.
+7. Every run ends with a **color audit** in the log — each distinct cell
    fill and the BT color it resolved to, with counts — so a bad
    nearest-match is visible before anything is printed.
+
+### Per-job color overrides
+
+When nearest-match picks the wrong BT color for a fill (a muted lavender
+landing on DarkGray, say), pin it with a JSON sidecar next to the workbook.
+The app loads both of these if present:
+
+| File | Scope |
+|---|---|
+| `colors.json` | every workbook in that folder |
+| `<workbook stem>.colors.json` | that one workbook — wins over the folder file |
+
+```json
+{
+  "#10253F": "OliveDrab",
+  "#B3A2C7": { "color": "Plum", "threshold": 30 }
+}
+```
+
+Keys are the cell fill as `#RRGGBB`; values are a BT color name, or an object
+with `color` and an RGB-distance `threshold` (default 30 — tight enough to
+catch the exact swatch and near-identical shades only). Names are validated
+against the workbook's `BT Colors` sheet; unknown names and malformed hex
+values are skipped with a warning. Job overrides take precedence over the
+built-in corrections for Excel's default swatches (`COLOR_OVERRIDES` in
+`generate_bt_labels.py`), and the color audit tags every line they produced
+with `[job override]`.
 
 ### Updating an existing CSV
 
@@ -61,6 +96,21 @@ generator collects them into an **extras** list and asks the user to opt in:
 
 The GUI shows a checkbox dialog grouped by category (with per-group "All" /
 "None" buttons); the CLI asks y/N per category.
+
+## Code map
+
+- `find_blocks(ws)` — locates MCD blocks by header scan; `strict=True`
+  requires `CH#` two rows below the header.
+- `parse_schedule(ws, bt_colors, theme_colors, job_overrides)` → `(entries,
+  extras, notes)`; `_parse_block()` does the work for one block.
+- `match_bt_color(rgb, bt_colors, job_overrides)` — job sidecar overrides,
+  then `COLOR_OVERRIDES`, then nearest match against the BT Colors sheet.
+- `load_color_overrides(input_file, bt_colors, log)` — reads the sidecars.
+- `generate(input_file, output_csv, log, extras_confirm, append)` — the
+  entry point used by both the CLI and the GUI.
+
+Entries carry an internal `_rgb` (source fill) used by the audit; it is not
+written to the CSV (`FIELDNAMES` is the CSV contract).
 
 ## Running
 
