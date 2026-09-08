@@ -90,7 +90,7 @@ SKIP_CABLE_VALUES = {"SPLICE", "DIRECT", "N/A", "NONE"}
 COLOR_OVERRIDES = [
     (255, 194,  66, "DarkOrange", 50),  # Excel default orange → BT Goldenrod (~R240 G152 B55)
     ( 57,  11, 186, "Blue",       50),  # deep purple-blue → plain Blue
-    (  0, 112, 192, "RoyalBlue",  50),  # Excel default blue → RoyalBlue (nearest-match lands on DarkCyan)
+    (  0, 112, 192, "Blue",       50),  # Excel default blue → Blue (nearest-match lands on DarkCyan)
     (112,  48, 160, "Purple",     40),  # Excel default purple → Purple (nearest-match lands on DarkSlateBlue)
 ]
 
