@@ -10,6 +10,7 @@ Output columns: size, labelName, secLabelName, location, length, qty,
 """
 
 import csv
+import json
 import re
 import sys
 import zipfile
@@ -152,21 +153,89 @@ def load_bt_colors(wb) -> dict:
     return colors
 
 
-def match_bt_color(cell_rgb: str, bt_colors: dict) -> str:
+def _override_hit(cell_rgb: str, overrides) -> str | None:
+    """Return the override color name whose source is within threshold of cell_rgb."""
+    hex6 = cell_rgb[-6:].upper()
+    r, g, b = int(hex6[0:2], 16), int(hex6[2:4], 16), int(hex6[4:6], 16)
+    for sr, sg, sb, bt_name, threshold in overrides:
+        if ((r - sr) ** 2 + (g - sg) ** 2 + (b - sb) ** 2) ** 0.5 <= threshold:
+            return bt_name
+    return None
+
+
+def load_color_overrides(input_file: Path, bt_colors: dict, log=print) -> list:
+    """
+    Load per-job color overrides from JSON sidecar files next to the workbook.
+
+      <folder>/colors.json                  applies to every workbook in the folder
+      <folder>/<workbook stem>.colors.json  applies to this workbook only, and wins
+
+    Each file maps a cell fill to the BT color it should print as:
+
+      {
+        "#10253F": "OliveDrab",
+        "#B3A2C7": {"color": "Plum", "threshold": 30}
+      }
+
+    The short form uses a threshold of 30 (RGB distance) — tight enough to
+    catch the exact swatch and near-identical shades only.  Color names must
+    exist in the workbook's BT Colors sheet; unknown names are skipped with a
+    warning so Bartender never receives a color it doesn't have.
+
+    Returns a list of (r, g, b, name, threshold), most specific first.
+    """
+    candidates = [
+        input_file.with_name(input_file.stem + ".colors.json"),
+        input_file.with_name("colors.json"),
+    ]
+    overrides = []
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                mapping = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            log(f"  ⚠ Could not read {path.name}: {exc}")
+            continue
+        if not isinstance(mapping, dict):
+            log(f"  ⚠ {path.name}: expected an object of {{\"#RRGGBB\": \"BTColor\"}}")
+            continue
+        loaded = 0
+        for hex_str, spec in mapping.items():
+            hx = str(hex_str).strip().lstrip("#").upper()
+            if len(hx) != 6 or any(ch not in "0123456789ABCDEF" for ch in hx):
+                log(f"  ⚠ {path.name}: '{hex_str}' is not a #RRGGBB color — skipped")
+                continue
+            if isinstance(spec, dict):
+                name, threshold = spec.get("color"), spec.get("threshold", 30)
+            else:
+                name, threshold = spec, 30
+            if name not in bt_colors:
+                log(f"  ⚠ {path.name}: '{name}' is not in the BT Colors sheet — skipped")
+                continue
+            overrides.append((int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16),
+                              name, float(threshold)))
+            loaded += 1
+        log(f"Loaded {loaded} color override(s) from {path.name}")
+    return overrides
+
+
+def match_bt_color(cell_rgb: str, bt_colors: dict, job_overrides=None) -> str:
     """Return the BT Color name whose RGB is closest to cell_rgb (6-char RRGGBB).
 
-    COLOR_OVERRIDES are checked first: if the cell color falls within the
-    threshold distance of a known override source, the override name is returned
-    directly without running the nearest-match algorithm.
+    Overrides are checked before the nearest-match algorithm: per-job
+    overrides from the colors.json sidecars first, then the built-in
+    COLOR_OVERRIDES that correct Excel's default swatches.
     """
+    hit = _override_hit(cell_rgb, list(job_overrides or []) + COLOR_OVERRIDES)
+    if hit:
+        return hit
+
     hex6 = cell_rgb[-6:].upper()
     r = int(hex6[0:2], 16)
     g = int(hex6[2:4], 16)
     b = int(hex6[4:6], 16)
-
-    for sr, sg, sb, bt_name, threshold in COLOR_OVERRIDES:
-        if ((r - sr) ** 2 + (g - sg) ** 2 + (b - sb) ** 2) ** 0.5 <= threshold:
-            return bt_name
 
     best, best_d = "White", float("inf")
     for name, (cr, cg, cb) in bt_colors.items():
@@ -346,34 +415,43 @@ def _block_has_data(ws, r: int, c: int) -> bool:
     return False
 
 
-def parse_schedule(ws, bt_colors: dict, theme_colors: dict):
+def parse_schedule(ws, bt_colors: dict, theme_colors: dict, job_overrides=None):
     """
-    Return (entries, extras) for every populated channel in a schedule sheet.
+    Return (entries, extras, notes) for every populated channel in a sheet.
 
     `extras` is a list of (category, entry_dict) tuples where category is one
     of the keys in EXTRAS_CATEGORIES.  These are label entries that require
     user confirmation before being included in the final output.
+
+    `notes` is a list of human-readable strings about decisions worth showing
+    the user — cables labeled from a section label because the row had no
+    channel LABEL, and cables skipped because nothing could name them.
     """
-    entries, extras = [], []
+    entries, extras, notes = [], [], []
     for block_start, base in find_blocks(ws):
-        e, x = _parse_block(ws, block_start, base, bt_colors, theme_colors)
+        e, x, n = _parse_block(ws, block_start, base, bt_colors, theme_colors,
+                               job_overrides)
         entries.extend(e)
         extras.extend(x)
-    return entries, extras
+        notes.extend(n)
+    return entries, extras, notes
 
 
-def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors: dict):
+def _parse_block(ws, block_start: int, base: int, bt_colors: dict,
+                 theme_colors: dict, job_overrides=None):
     mcd_cell     = ws.cell(row=block_start,           column=base + OFF_MCD)
     section_cell = ws.cell(row=block_start,           column=base + OFF_SECTION)
 
     mcd_val = mcd_cell.value
     if not mcd_val or not str(mcd_val).startswith("MCD"):
-        return [], []
+        return [], [], []
 
     try:
         mcd_num = int(str(mcd_val).split()[-1])
     except ValueError:
-        return [], []
+        return [], [], []
+
+    notes = []
 
     section_name = section_cell.value
     # Section name is optional — if absent, derive location from the sheet name
@@ -443,13 +521,23 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
     # first usable label-cell color for use on orphan entries.
     soca_a_used  = False
     soca_b_used  = False
-    block_rgb    = None    # first non-white label-cell color seen in this block
+
+    # Block color = first painted LABEL cell.  Found up front so rows that
+    # have no LABEL of their own (ghost rows) and orphan labels can borrow it
+    # even when they come before the first painted row.
+    block_rgb = None
+    for row_idx in range(block_start + DATA_ROW_START,
+                         block_start + DATA_ROW_START + DATA_ROW_COUNT):
+        rgb = get_cell_rgb(ws.cell(row=row_idx, column=base + OFF_LABEL), theme_colors)
+        if rgb not in UNPAINTED and rgb != "000000":
+            block_rgb = rgb
+            break
 
     def make_entry(label_name, length, cable, qty, rgb):
         if rgb in UNPAINTED:
             bg, txt = "White", "Black"
         else:
-            bg, txt = match_bt_color(rgb, bt_colors), text_color_for(rgb)
+            bg, txt = match_bt_color(rgb, bt_colors, job_overrides), text_color_for(rgb)
         return {
             "size":         "small" if cable == "TJ21" else "med",
             "labelName":    label_name,
@@ -485,16 +573,15 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
         if seen is not None:
             key = (label_name, length, entry["bgColor"])
             if key in seen:
-                return
+                return unpainted
             seen.add(key)
         bucket.append(entry)
+        return unpainted
 
     for row_idx in range(block_start + DATA_ROW_START,
                          block_start + DATA_ROW_START + DATA_ROW_COUNT):
         label_cell    = ws.cell(row=row_idx, column=base + OFF_LABEL)
         channel_label = label_cell.value
-        if not channel_label:
-            continue
 
         ch_num    = ws.cell(row=row_idx, column=base).value  # CH# column
         mc1_cell  = ws.cell(row=row_idx, column=base + OFF_MC1)
@@ -504,29 +591,59 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
         cc2_cell  = ws.cell(row=row_idx, column=base + OFF_CC2)
         mc1, mc2, soca_val, cc_val, cc2_val = (
             c.value for c in (mc1_cell, mc2_cell, soca_cell, cc_cell, cc2_cell))
+        has_cable = bool(mc1 or mc2 or soca_val or cc_val or cc2_val)
 
-        row_rgb = get_cell_rgb(label_cell, theme_colors)
-        if row_rgb not in UNPAINTED and row_rgb != "000000" and block_rgb is None:
-            block_rgb = row_rgb
-
-        # Skip unpainted rows that have no cable data at all — they're just blank.
-        if row_rgb in UNPAINTED and not (mc1 or mc2 or soca_val or cc_val or cc2_val):
+        if not channel_label and not has_cable:
             continue
 
-        if mc1:
-            emit(mc1_entries, u_mc1_entries, None, None,
-                 channel_label, mc1, "MC", 3, mc1_cell, row_rgb)
-        if mc2:
-            emit(mc2_entries, u_mc2_entries, None, None,
-                 channel_label, mc2, "MC", 3, mc2_cell, row_rgb)
+        row_rgb = get_cell_rgb(label_cell, theme_colors)
+
+        # Skip unpainted rows that have no cable data at all — they're just blank.
+        if row_rgb in UNPAINTED and not has_cable:
+            continue
+
+        # Ghost row: cable data but no channel LABEL.  SOCA and TJ cables can
+        # still be named from the block's section labels; they borrow the
+        # block color so they match their sibling labels.
+        ghost = not channel_label
+        if ghost and row_rgb in UNPAINTED and block_rgb:
+            row_rgb = block_rgb
+
+        def note_ghost(cable, val, name, unpainted):
+            where = (" (no fill anywhere in the block — offered as an unpainted extra)"
+                     if unpainted else "")
+            notes.append(f"MCD {mcd_num} ch{ch_num}: no channel LABEL — "
+                         f"{cable} {val} labeled from section label '{name}'{where}")
+
+        def note_skip(cable, val, why):
+            notes.append(f"MCD {mcd_num} ch{ch_num}: {cable} {val} skipped — {why}")
+
+        if mc1 or mc2:
+            if channel_label:
+                if mc1:
+                    emit(mc1_entries, u_mc1_entries, None, None,
+                         channel_label, mc1, "MC", 3, mc1_cell, row_rgb)
+                if mc2:
+                    emit(mc2_entries, u_mc2_entries, None, None,
+                         channel_label, mc2, "MC", 3, mc2_cell, row_rgb)
+            else:
+                # MC labels are named by the channel; nothing else can name them.
+                for val in (mc1, mc2):
+                    if val:
+                        note_skip("MC", val, "no channel LABEL to name it")
 
         # Use the section-level TJ label if defined, otherwise fall back to
         # the individual channel label (for schedules without named TJ trunks).
         effective_tj = tj_label or channel_label
         for cell, val in ((cc_cell, cc_val), (cc2_cell, cc2_val)):
             if val and is_labeled_cable(val):
-                emit(tj_entries, u_tj_entries, tj_seen, u_tj_seen,
-                     effective_tj, val, "TJ21", 4, cell, row_rgb)
+                if not effective_tj:
+                    note_skip("TJ21", val, "no TJ label or channel LABEL to name it")
+                    continue
+                unp = emit(tj_entries, u_tj_entries, tj_seen, u_tj_seen,
+                           effective_tj, val, "TJ21", 4, cell, row_rgb)
+                if ghost:
+                    note_ghost("TJ21", val, effective_tj, unp)
 
         if soca_val and is_labeled_cable(soca_val):
             # Circuits 1-4 → SOCA A label; circuits 5-8 → SOCA B label.
@@ -535,16 +652,21 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
                 ch = int(ch_num)
             except (TypeError, ValueError):
                 ch = 0
-            if ch <= 4:
-                soca_name = soca_a_label or channel_label
-                soca_a_used = True
+            side_label = soca_a_label if ch <= 4 else soca_b_label
+            soca_name  = side_label or channel_label
+            if not soca_name:
+                note_skip("SOCA", soca_val, "no SOCA label or channel LABEL to name it")
             else:
-                soca_name = soca_b_label or channel_label
-                soca_b_used = True
-            # B/O4 breakouts get 2 labels; full socapex cables get 4.
-            soca_qty = 2 if str(soca_val).strip().upper().startswith("B/O") else 4
-            emit(soca_entries, u_soca_entries, soca_seen, u_soca_seen,
-                 soca_name, soca_val, "SOCA", soca_qty, soca_cell, row_rgb)
+                if ch <= 4:
+                    soca_a_used = True
+                else:
+                    soca_b_used = True
+                # B/O4 breakouts get 2 labels; full socapex cables get 4.
+                soca_qty = 2 if str(soca_val).strip().upper().startswith("B/O") else 4
+                unp = emit(soca_entries, u_soca_entries, soca_seen, u_soca_seen,
+                           soca_name, soca_val, "SOCA", soca_qty, soca_cell, row_rgb)
+                if ghost:
+                    note_ghost("SOCA", soca_val, soca_name, unp)
 
     # ── Orphan detection ─────────────────────────────────────────────────────
     # Orphan = section-level label defined but no channel produced a cable
@@ -552,8 +674,8 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
     # cell in the block; if the block has no color at all, default to white.
     extras = []
     o_rgb = block_rgb or "FFFFFF"
-    o_bg  = match_bt_color(o_rgb, bt_colors) if block_rgb else "White"
-    o_txt = text_color_for(o_rgb)           if block_rgb else "Black"
+    o_bg  = match_bt_color(o_rgb, bt_colors, job_overrides) if block_rgb else "White"
+    o_txt = text_color_for(o_rgb)                          if block_rgb else "Black"
 
     def make_orphan(label_name, cable):
         return {
@@ -590,7 +712,7 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
         extras.append(("unpainted", u))
 
     entries = mc1_entries + mc2_entries + tj_entries + soca_entries
-    return entries, extras
+    return entries, extras, notes
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -655,6 +777,9 @@ def generate(input_file: Path, output_csv: Path, log=None,
     bt_colors = load_bt_colors(wb)
     log(f"Loaded {len(bt_colors)} BT Colors")
 
+    job_overrides = load_color_overrides(input_file, bt_colors, log)
+    sidecar_name  = input_file.stem + ".colors.json"
+
     _NON_SCHEDULE = {
         "BT Labels", "BT Colors", "Other Data Validations",
         "ACTIVE TOTALS", "SPARE WORKSHEET", "TOTALS FOR PULL SHEET",
@@ -690,13 +815,16 @@ def generate(input_file: Path, output_csv: Path, log=None,
                 log(f"  ⚠ {ws.title}: '{ws.cell(row=r, column=c).value}' at row {r} "
                     f"col {c} has data but is not a well-formed block — skipped")
 
-        entries, extras = parse_schedule(ws, bt_colors, theme_colors)
+        entries, extras, notes = parse_schedule(ws, bt_colors, theme_colors,
+                                                job_overrides)
         # Per-sheet summary of extras, grouped by category
         per_cat = Counter(cat for cat, _ in extras)
         category_label = dict(EXTRAS_CATEGORIES)
-        notes = [f"{n} {category_label.get(c, c)}" for c, n in per_cat.items()]
+        summary = [f"{n} {category_label.get(c, c)}" for c, n in per_cat.items()]
         log(f"  {ws.title}: {len(entries)} label entries"
-            + (f"  ({'; '.join(notes)})" if notes else ""))
+            + (f"  ({'; '.join(summary)})" if summary else ""))
+        for n in notes:
+            log(f"    · {n}")
         rows.extend(entries)
         all_extras.extend(extras)
 
@@ -740,7 +868,10 @@ def generate(input_file: Path, output_csv: Path, log=None,
     log("\nColor audit (cell fill → label color):")
     for (rgb, bg, txt), n in sorted(audit.items(), key=lambda kv: (-kv[1], kv[0])):
         src = f"#{rgb}" if rgb and rgb not in UNPAINTED else "(no fill)"
-        log(f"  {src:9} → {bg}/{txt}  ({n} label{'s' if n != 1 else ''})")
+        via = "  [job override]" if rgb and _override_hit(rgb, job_overrides) else ""
+        log(f"  {src:9} → {bg}/{txt}  ({n} label{'s' if n != 1 else ''}){via}")
+    log(f"  To pin a fill to a different BT color, add it to {sidecar_name} "
+        f"(this workbook) or colors.json (whole folder) next to the schedule.")
 
     # ── Append mode merge ─────────────────────────────────────────────────────
     if existing:
