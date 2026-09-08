@@ -281,6 +281,71 @@ EXTRAS_CATEGORIES = [
 ]
 
 
+_MCD_HEADER_RE = re.compile(r"^MCD\s+\d+$")
+
+# Fill values treated as "no color": Excel's default white and the template's
+# light-grey placeholder shading.
+UNPAINTED = ("FFFFFF", "E0E0E0")
+
+
+def find_blocks(ws, strict: bool = True):
+    """
+    Locate every MCD block in a sheet by scanning for "MCD n" header cells,
+    rather than assuming the template's fixed grid (bases at columns 2 and 15,
+    a block every 12 rows).  Real-world schedules get restacked, shifted a
+    column, or lose a row — and a fixed grid silently drops those blocks.
+
+    Returns a list of (row, col) block origins in sheet order.  With
+    strict=True a header only counts if the column-header row two rows below
+    it starts with "CH#"; that filters stray "MCD n" text and malformed blocks
+    whose data would otherwise be read at the wrong offsets.
+    """
+    blocks = []
+    for r in range(1, min(ws.max_row, 600) + 1):
+        for c in range(1, min(ws.max_column, 60) + 1):
+            v = ws.cell(row=r, column=c).value
+            if v is None or not _MCD_HEADER_RE.match(str(v).strip()):
+                continue
+            if strict:
+                hdr = ws.cell(row=r + 2, column=c).value
+                if str(hdr).strip().upper() != "CH#":
+                    continue
+            blocks.append((r, c))
+    return blocks
+
+
+# Template header/placeholder words found in a block's labels and column-header
+# rows.  Used to tell real channel data apart from empty template scaffolding.
+_HEADER_WORDS = {"RACK", "CH#", "LABEL", "TONNAGE", "MC1", "MC2", "PC",
+                 "SOCA", "CC", "CC2", "CONTROLLER", "CASE", "TYPE:"}
+
+
+def _block_has_data(ws, r: int, c: int) -> bool:
+    """
+    True if the rows under an MCD header hold anything beyond template
+    headers/placeholders in the cable columns.  Lets the caller warn about a
+    malformed block that carries real data while staying quiet about the
+    empty spare blocks every template ships with.
+    """
+    # Scan only the eight channel rows under the CH# header (normally +2;
+    # +1 when the labels row is missing) so template footnotes below the
+    # block — e.g. "^ SINGLE CABLE" — don't count as data.
+    hdr_off = next((o for o in (1, 2, 3)
+                    if str(ws.cell(row=r + o, column=c).value).strip().upper() == "CH#"),
+                   None)
+    first = r + hdr_off + 1 if hdr_off else r + 1
+    for rr in range(first, first + DATA_ROW_COUNT):
+        for cc in range(c + 1, c + 9):
+            v = ws.cell(row=rr, column=cc).value
+            if v is None:
+                continue
+            s = str(v).strip().upper()
+            if not s or s in _HEADER_WORDS or "LABEL" in s or s.endswith(":"):
+                continue
+            return True
+    return False
+
+
 def parse_schedule(ws, bt_colors: dict, theme_colors: dict):
     """
     Return (entries, extras) for every populated channel in a schedule sheet.
@@ -290,11 +355,10 @@ def parse_schedule(ws, bt_colors: dict, theme_colors: dict):
     user confirmation before being included in the final output.
     """
     entries, extras = [], []
-    for block_start in range(2, ws.max_row, BLOCK_PERIOD):
-        for base in (2, 15):
-            e, x = _parse_block(ws, block_start, base, bt_colors, theme_colors)
-            entries.extend(e)
-            extras.extend(x)
+    for block_start, base in find_blocks(ws):
+        e, x = _parse_block(ws, block_start, base, bt_colors, theme_colors)
+        entries.extend(e)
+        extras.extend(x)
     return entries, extras
 
 
@@ -326,8 +390,7 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
     # SOCA A covers circuits 1-4; SOCA B covers circuits 5-8.
     # The two label values appear as non-header, non-None cells in the labels row
     # between col base+2 and base+9 (positions vary between schedules).
-    header_keywords = {"RACK", "CH#", "LABEL", "TONNAGE", "MC1", "MC2", "PC",
-                       "SOCA", "CC", "CC2", "CONTROLLER", "CASE", "TYPE:"}
+    header_keywords = _HEADER_WORDS
 
     def _is_header_like(val) -> bool:
         """True if a label-row cell is a header/placeholder, not a real label."""
@@ -382,6 +445,50 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
     soca_b_used  = False
     block_rgb    = None    # first non-white label-cell color seen in this block
 
+    def make_entry(label_name, length, cable, qty, rgb):
+        if rgb in UNPAINTED:
+            bg, txt = "White", "Black"
+        else:
+            bg, txt = match_bt_color(rgb, bt_colors), text_color_for(rgb)
+        return {
+            "size":         "small" if cable == "TJ21" else "med",
+            "labelName":    label_name,
+            "secLabelName": label_name,
+            "location":     location,
+            "length":       length,
+            "qty":          qty,
+            "textColor":    txt,
+            "BTColorText":  f"BTColor.{txt}",
+            "bgColor":      bg,
+            "BTColorBG":    f"BTColor.{bg}",
+            "cable":        cable,
+            "printed":      0,
+            "MCD":          mcd_num,
+            "_rgb":         rgb,     # source fill, for the color audit (not written to CSV)
+        }
+
+    def emit(painted_bucket, unpainted_bucket, painted_seen, unpainted_seen,
+             label_name, length, cable, qty, cell, row_rgb):
+        """
+        Build one entry and route it.  A painted cable cell sets its own label
+        color; otherwise the row's LABEL color applies.  Entries with no color
+        from either source go to the "unpainted" buckets for user confirmation.
+        Shared cables (TJ/SOCA) are emitted once per (label, length, color).
+        """
+        rgb = get_cell_rgb(cell, theme_colors)
+        if rgb in UNPAINTED:
+            rgb = row_rgb
+        entry = make_entry(label_name, length, cable, qty, rgb)
+        unpainted = rgb in UNPAINTED
+        bucket = unpainted_bucket if unpainted else painted_bucket
+        seen   = unpainted_seen   if unpainted else painted_seen
+        if seen is not None:
+            key = (label_name, length, entry["bgColor"])
+            if key in seen:
+                return
+            seen.add(key)
+        bucket.append(entry)
+
     for row_idx in range(block_start + DATA_ROW_START,
                          block_start + DATA_ROW_START + DATA_ROW_COUNT):
         label_cell    = ws.cell(row=row_idx, column=base + OFF_LABEL)
@@ -389,74 +496,37 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
         if not channel_label:
             continue
 
-        ch_num   = ws.cell(row=row_idx, column=base          ).value  # CH# column
-        mc1      = ws.cell(row=row_idx, column=base + OFF_MC1  ).value
-        mc2      = ws.cell(row=row_idx, column=base + OFF_MC2  ).value
-        soca_val = ws.cell(row=row_idx, column=base + OFF_SOCA ).value
-        cc_val   = ws.cell(row=row_idx, column=base + OFF_CC   ).value
-        cc2_val  = ws.cell(row=row_idx, column=base + OFF_CC2  ).value
+        ch_num    = ws.cell(row=row_idx, column=base).value  # CH# column
+        mc1_cell  = ws.cell(row=row_idx, column=base + OFF_MC1)
+        mc2_cell  = ws.cell(row=row_idx, column=base + OFF_MC2)
+        soca_cell = ws.cell(row=row_idx, column=base + OFF_SOCA)
+        cc_cell   = ws.cell(row=row_idx, column=base + OFF_CC)
+        cc2_cell  = ws.cell(row=row_idx, column=base + OFF_CC2)
+        mc1, mc2, soca_val, cc_val, cc2_val = (
+            c.value for c in (mc1_cell, mc2_cell, soca_cell, cc_cell, cc2_cell))
 
-        cell_rgb = get_cell_rgb(label_cell, theme_colors)
-        if cell_rgb not in ("FFFFFF", "E0E0E0", "000000") and block_rgb is None:
-            block_rgb = cell_rgb
-
-        is_unpainted = cell_rgb in ("FFFFFF", "E0E0E0")
+        row_rgb = get_cell_rgb(label_cell, theme_colors)
+        if row_rgb not in UNPAINTED and row_rgb != "000000" and block_rgb is None:
+            block_rgb = row_rgb
 
         # Skip unpainted rows that have no cable data at all — they're just blank.
-        if is_unpainted and not (mc1 or mc2 or soca_val or cc_val or cc2_val):
+        if row_rgb in UNPAINTED and not (mc1 or mc2 or soca_val or cc_val or cc2_val):
             continue
 
-        if is_unpainted:
-            bg_color  = "White"
-            txt_color = "Black"
-        else:
-            bg_color  = match_bt_color(cell_rgb, bt_colors)
-            txt_color = text_color_for(cell_rgb)
-
-        def make_entry(label_name, length, cable, qty,
-                       _bg=bg_color, _txt=txt_color):
-            return {
-                "size":         "small" if cable == "TJ21" else "med",
-                "labelName":    label_name,
-                "secLabelName": label_name,
-                "location":     location,
-                "length":       length,
-                "qty":          qty,
-                "textColor":    _txt,
-                "BTColorText":  f"BTColor.{_txt}",
-                "bgColor":      _bg,
-                "BTColorBG":    f"BTColor.{_bg}",
-                "cable":        cable,
-                "printed":      0,
-                "MCD":          mcd_num,
-            }
-
-        # Route entries to the painted or unpainted buckets.
-        tgt_mc1       = u_mc1_entries  if is_unpainted else mc1_entries
-        tgt_mc2       = u_mc2_entries  if is_unpainted else mc2_entries
-        tgt_tj        = u_tj_entries   if is_unpainted else tj_entries
-        tgt_soca      = u_soca_entries if is_unpainted else soca_entries
-        tgt_tj_seen   = u_tj_seen      if is_unpainted else tj_seen
-        tgt_soca_seen = u_soca_seen    if is_unpainted else soca_seen
-
         if mc1:
-            tgt_mc1.append(make_entry(channel_label, mc1, "MC", 3))
+            emit(mc1_entries, u_mc1_entries, None, None,
+                 channel_label, mc1, "MC", 3, mc1_cell, row_rgb)
         if mc2:
-            tgt_mc2.append(make_entry(channel_label, mc2, "MC", 3))
+            emit(mc2_entries, u_mc2_entries, None, None,
+                 channel_label, mc2, "MC", 3, mc2_cell, row_rgb)
 
         # Use the section-level TJ label if defined, otherwise fall back to
         # the individual channel label (for schedules without named TJ trunks).
         effective_tj = tj_label or channel_label
-        if cc_val and is_labeled_cable(cc_val):
-            key = (effective_tj, cc_val)
-            if key not in tgt_tj_seen:
-                tgt_tj_seen.add(key)
-                tgt_tj.append(make_entry(effective_tj, cc_val, "TJ21", 4))
-        if cc2_val and is_labeled_cable(cc2_val):
-            key = (effective_tj, cc2_val)
-            if key not in tgt_tj_seen:
-                tgt_tj_seen.add(key)
-                tgt_tj.append(make_entry(effective_tj, cc2_val, "TJ21", 4))
+        for cell, val in ((cc_cell, cc_val), (cc2_cell, cc2_val)):
+            if val and is_labeled_cable(val):
+                emit(tj_entries, u_tj_entries, tj_seen, u_tj_seen,
+                     effective_tj, val, "TJ21", 4, cell, row_rgb)
 
         if soca_val and is_labeled_cable(soca_val):
             # Circuits 1-4 → SOCA A label; circuits 5-8 → SOCA B label.
@@ -471,14 +541,10 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
             else:
                 soca_name = soca_b_label or channel_label
                 soca_b_used = True
-            # Multiple channels share the same physical SOCA cable — emit only once
-            # per unique (label, length) combination.
             # B/O4 breakouts get 2 labels; full socapex cables get 4.
-            key = (soca_name, soca_val)
-            if key not in tgt_soca_seen:
-                tgt_soca_seen.add(key)
-                soca_qty = 2 if str(soca_val).strip().upper().startswith("B/O") else 4
-                tgt_soca.append(make_entry(soca_name, soca_val, "SOCA", soca_qty))
+            soca_qty = 2 if str(soca_val).strip().upper().startswith("B/O") else 4
+            emit(soca_entries, u_soca_entries, soca_seen, u_soca_seen,
+                 soca_name, soca_val, "SOCA", soca_qty, soca_cell, row_rgb)
 
     # ── Orphan detection ─────────────────────────────────────────────────────
     # Orphan = section-level label defined but no channel produced a cable
@@ -504,6 +570,7 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict, theme_colors:
             "cable":        cable,
             "printed":      0,
             "MCD":          mcd_num,
+            "_rgb":         o_rgb,
         }
 
     # SOCA orphans: label defined in the labels row, but no channel on that
@@ -534,8 +601,13 @@ FIELDNAMES = [
 ]
 
 
+def _row_key(row: dict) -> tuple:
+    """Identity of a label row for diffing — every CSV field except `printed`."""
+    return tuple(str(row.get(f, "")) for f in FIELDNAMES if f != "printed")
+
+
 def generate(input_file: Path, output_csv: Path, log=None,
-             extras_confirm=None):
+             extras_confirm=None, append: bool = False):
     """
     Core entry point — can be called from the CLI or the GUI.
 
@@ -559,6 +631,11 @@ def generate(input_file: Path, output_csv: Path, log=None,
                       Must return a list[bool] the same length as `items`;
                       True means include that item. If None, all extras are
                       silently skipped.
+    append          : If True and `output_csv` already exists, keep its rows
+                      exactly as they are (including their `printed` status)
+                      and add only labels that aren't already in it.  Rows in
+                      the file that the schedule no longer produces are kept
+                      and reported.  If False, the file is rewritten.
 
     Returns
     -------
@@ -584,20 +661,35 @@ def generate(input_file: Path, output_csv: Path, log=None,
         "DISTRO CASING", "DISTRO CASING REPORT", "COPY TO PS",
     }
 
-    def _is_schedule(ws) -> bool:
-        v = ws.cell(row=2, column=2).value
-        return v is not None and "MCD" in str(v).upper()
-
+    # A schedule sheet is any sheet that contains at least one MCD block.
     schedule_sheets = [
         wb[name] for name in wb.sheetnames
-        if name not in _NON_SCHEDULE and _is_schedule(wb[name])
+        if name not in _NON_SCHEDULE and find_blocks(wb[name])
     ]
     log(f"Found {len(schedule_sheets)} schedule sheet(s): "
         f"{', '.join(ws.title for ws in schedule_sheets)}")
 
+    # Existing CSV rows to preserve in append mode
+    existing = []
+    if append and output_csv.exists():
+        with open(output_csv, newline="", encoding="utf-8") as f:
+            existing = list(csv.DictReader(f))
+        log(f"Append mode: {len(existing)} existing row(s) loaded from {output_csv.name}")
+    existing_keys = {_row_key(r) for r in existing}
+
     rows       = []
     all_extras = []
     for ws in schedule_sheets:
+        # Warn about MCD headers that don't sit on a well-formed block
+        # (missing labels/header rows) — their data can't be read safely.
+        # Empty spare blocks from the template are ignored silently.
+        loose  = set(find_blocks(ws, strict=False))
+        strict = set(find_blocks(ws))
+        for r, c in sorted(loose - strict):
+            if _block_has_data(ws, r, c):
+                log(f"  ⚠ {ws.title}: '{ws.cell(row=r, column=c).value}' at row {r} "
+                    f"col {c} has data but is not a well-formed block — skipped")
+
         entries, extras = parse_schedule(ws, bt_colors, theme_colors)
         # Per-sheet summary of extras, grouped by category
         per_cat = Counter(cat for cat, _ in extras)
@@ -607,6 +699,10 @@ def generate(input_file: Path, output_csv: Path, log=None,
             + (f"  ({'; '.join(notes)})" if notes else ""))
         rows.extend(entries)
         all_extras.extend(extras)
+
+    # In append mode, don't re-ask about extras that are already in the file.
+    if existing_keys:
+        all_extras = [(c, e) for c, e in all_extras if _row_key(e) not in existing_keys]
 
     # ── Extras handling ───────────────────────────────────────────────────────
     if all_extras and extras_confirm is not None:
@@ -637,10 +733,39 @@ def generate(input_file: Path, output_csv: Path, log=None,
     elif all_extras:
         log(f"Skipping {len(all_extras)} extra label(s) (no confirmation callback).")
 
+    # ── Color audit ───────────────────────────────────────────────────────────
+    # Show every distinct cell fill and the BT color it resolved to, so a bad
+    # nearest-match is visible before anything is printed.
+    audit = Counter((r.get("_rgb", ""), r["bgColor"], r["textColor"]) for r in rows)
+    log("\nColor audit (cell fill → label color):")
+    for (rgb, bg, txt), n in sorted(audit.items(), key=lambda kv: (-kv[1], kv[0])):
+        src = f"#{rgb}" if rgb and rgb not in UNPAINTED else "(no fill)"
+        log(f"  {src:9} → {bg}/{txt}  ({n} label{'s' if n != 1 else ''})")
+
+    # ── Append mode merge ─────────────────────────────────────────────────────
+    if existing:
+        fresh_keys = {_row_key(r) for r in rows}
+        new_rows   = [r for r in rows if _row_key(r) not in existing_keys]
+        stale      = [r for r in existing if _row_key(r) not in fresh_keys]
+        log(f"\nAppend: keeping {len(existing)} existing row(s) with their print "
+            f"status; adding {len(new_rows)} new row(s).")
+        for r in new_rows:
+            log(f"  + MCD {r['MCD']} — {r['labelName']} {r['length']} ({r['cable']}, "
+                f"{r['bgColor']})")
+        if stale:
+            log(f"  {len(stale)} existing row(s) are no longer produced by the "
+                f"schedule (kept as-is — check whether they were changed or removed):")
+            for r in stale:
+                log(f"  ? MCD {r['MCD']} — {r['labelName']} {r['length']} ({r['cable']}, "
+                    f"{r['bgColor']}) printed={r['printed']}")
+        rows = existing + new_rows
+    elif append:
+        log(f"\nAppend mode: {output_csv.name} doesn't exist yet — writing a new file.")
+
     log(f"\nTotal label entries: {len(rows)}")
 
     with open(output_csv, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
+        writer = csv.DictWriter(f, fieldnames=FIELDNAMES, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -699,9 +824,15 @@ def main():
     raw_out = input(f"Output CSV [{default_csv.name}]: ").strip().strip("'\"")
     output_csv = Path(raw_out).expanduser() if raw_out else default_csv
 
+    append = False
+    if output_csv.exists():
+        resp = input(f"{output_csv.name} exists — append new labels and keep "
+                     f"print status? [Y/n]: ").strip().lower()
+        append = resp in ("", "y", "yes")
+
     print()
     generate(input_file, output_csv,
-             extras_confirm=_cli_extras_confirm)
+             extras_confirm=_cli_extras_confirm, append=append)
 
 
 if __name__ == "__main__":

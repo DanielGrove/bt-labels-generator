@@ -81,6 +81,13 @@ class BTLabelsApp(tk.Tk):
         ttk.Button(form, text="Browse…",
                    command=self._browse_output).grid(row=1, column=2)
 
+        self._append_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            form,
+            text="Update existing CSV — keep print status, add new labels only",
+            variable=self._append_var,
+        ).grid(row=2, column=1, columnspan=2, sticky="w", padx=(8, 4), pady=(2, 0))
+
         ttk.Separator(self).pack(fill="x", padx=20, pady=8)
 
         # ── Buttons ───────────────────────────────────────────────────────────
@@ -173,6 +180,7 @@ class BTLabelsApp(tk.Tk):
         self._gen_btn.configure(state="disabled")
         self._status_var.set("Generating…")
         self._output_path = None
+        append = self._append_var.get()
 
         def worker():
             import warnings, threading
@@ -208,7 +216,7 @@ class BTLabelsApp(tk.Tk):
 
                 rows, by_cable, by_loc = core.generate(
                     Path(input_str), Path(output_str), log=log,
-                    extras_confirm=extras_confirm)
+                    extras_confirm=extras_confirm, append=append)
 
                 out_path = Path(output_str)
                 summary = (
