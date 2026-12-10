@@ -29,6 +29,12 @@ A user-facing reference for filling in the schedule template lives in
    nearest match from the workbook's `BT Colors` sheet is used. **A painted
    cable cell overrides that** — fill an individual SOCA / MC1 / MC2 / CC /
    CC2 cell and that one label takes the cell's color instead of the row's.
+   Fills are read the way Excel shows them: standard colors, theme colors
+   with their lighter/darker shades (Excel's HLS tint math, and its theme
+   index order where 0 = Background 1 and 1 = Text 1), and the legacy
+   indexed palette of converted `.xls` files. Black fills print as Black.
+   Text color is chosen against the BT color that actually prints, so black
+   labels get white text.
 4. SOCA and TJ21 entries are deduplicated by `(label, length, color)`
    because multiple channels share one physical cable.
 5. Quantities: 3 per MC label, 4 per SOCA / TJ21 label, 2 per B/O4 breakout.

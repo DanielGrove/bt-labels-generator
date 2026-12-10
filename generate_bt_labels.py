@@ -9,6 +9,7 @@ Output columns: size, labelName, secLabelName, location, length, qty,
                 textColor, BTColorText, bgColor, BTColorBG, cable, printed, MCD
 """
 
+import colorsys
 import csv
 import json
 import re
@@ -17,16 +18,19 @@ import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import openpyxl
+from openpyxl.styles.colors import COLOR_INDEX
 
 
 
 def load_theme_colors(xlsm_path: Path) -> dict:
     """
     Read xl/theme/theme1.xml from the workbook zip and return a dict of
-    {slot_index: (R, G, B)} for every color defined in the clrScheme.
+    {theme_index: (R, G, B)} for every color defined in the clrScheme.
 
-    Slot order matches Excel's theme index (0-based):
-      0=dk1  1=lt1  2=dk2  3=lt2
+    Keys are Excel's theme index as stored in a cell's fgColor.theme.  Excel
+    swaps the first two pairs relative to the XML order (dk1, lt1, dk2, lt2):
+      0=lt1 (White, Background 1)   1=dk1 (Black, Text 1)
+      2=lt2 (Background 2)          3=dk2 (Text 2)
       4=accent1 … 9=accent6  10=hlink  11=folHlink
 
     Handles both <a:srgbClr val="RRGGBB"/> and
@@ -39,7 +43,7 @@ def load_theme_colors(xlsm_path: Path) -> dict:
         return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
 
     slot_order = [
-        "dk1", "lt1", "dk2", "lt2",
+        "lt1", "dk1", "lt2", "dk2",
         "accent1", "accent2", "accent3", "accent4",
         "accent5", "accent6", "hlink", "folHlink",
     ]
@@ -245,6 +249,19 @@ def match_bt_color(cell_rgb: str, bt_colors: dict, job_overrides=None) -> str:
     return best
 
 
+def label_colors(cell_rgb: str, bt_colors: dict, job_overrides=None) -> tuple:
+    """
+    Return (bgColor, textColor) for a label from a cell fill.  Text contrast is
+    judged against the BT color that actually prints, not the source fill, so
+    an override (or a coarse nearest-match) can't leave dark text on a dark
+    label.  Black fills print Black with White text.
+    """
+    bg = match_bt_color(cell_rgb, bt_colors, job_overrides)
+    r, g, b = bt_colors.get(bg, (int(cell_rgb[-6:-4], 16), int(cell_rgb[-4:-2], 16),
+                                 int(cell_rgb[-2:], 16)))
+    return bg, text_color_for(f"{r:02X}{g:02X}{b:02X}")
+
+
 def text_color_for(cell_rgb: str) -> str:
     """Return 'White' or 'Black' based on perceived luminance of the background."""
     hex6 = cell_rgb[-6:]
@@ -256,23 +273,26 @@ def text_color_for(cell_rgb: str) -> str:
 
 
 def _apply_tint(base_rgb: tuple, tint: float) -> str:
-    """Apply an Office tint to a base (R,G,B) tuple and return a 6-char hex string."""
-    r, g, b = base_rgb
-    if tint > 0:
-        r = round(r + (255 - r) * tint)
-        g = round(g + (255 - g) * tint)
-        b = round(b + (255 - b) * tint)
-    elif tint < 0:
-        r = round(r * (1 + tint))
-        g = round(g * (1 + tint))
-        b = round(b * (1 + tint))
-    return f"{r:02X}{g:02X}{b:02X}"
+    """
+    Apply an Office tint to a base (R,G,B) tuple and return a 6-char hex string.
+
+    Excel tints in HLS space, changing luminance only (ECMA-376): a negative
+    tint darkens (L * (1 + tint)), a positive one lightens toward white
+    (L * (1 - tint) + tint).  Scaling RGB channels directly is not the same:
+    it turns e.g. "Tan, Background 2, Darker 50%" (an olive brown, #948A54)
+    into a flat gray.
+    """
+    if not tint:
+        return "%02X%02X%02X" % tuple(base_rgb)
+    h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in base_rgb))
+    l = l * (1 + tint) if tint < 0 else l * (1 - tint) + tint
+    return "%02X%02X%02X" % tuple(round(v * 255) for v in colorsys.hls_to_rgb(h, l, s))
 
 
 def get_cell_rgb(cell, theme_colors: dict) -> str:
     """
     Return the 6-char RRGGBB fill color of a cell.
-    Handles both rgb-type and theme-type fills.
+    Handles rgb, theme (with tint) and legacy indexed fills.
     Returns 'FFFFFF' for blank/unrecognized fills.
     theme_colors is the dict returned by load_theme_colors().
     """
@@ -285,6 +305,12 @@ def get_cell_rgb(cell, theme_colors: dict) -> str:
         base = theme_colors.get(fg.theme)
         if base:
             return _apply_tint(base, fg.tint)
+    if fg.type == "indexed" and fg.indexed is not None:
+        # Legacy 64-color palette (files converted from .xls); a workbook may
+        # define its own.  64/65 are "system" colors, treated as no fill.
+        palette = getattr(cell.parent.parent, "_colors", None) or COLOR_INDEX
+        if 0 <= fg.indexed < min(len(palette), 64):
+            return str(palette[fg.indexed])[-6:].upper()
     return "FFFFFF"
 
 
@@ -529,7 +555,7 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict,
     for row_idx in range(block_start + DATA_ROW_START,
                          block_start + DATA_ROW_START + DATA_ROW_COUNT):
         rgb = get_cell_rgb(ws.cell(row=row_idx, column=base + OFF_LABEL), theme_colors)
-        if rgb not in UNPAINTED and rgb != "000000":
+        if rgb not in UNPAINTED:
             block_rgb = rgb
             break
 
@@ -537,7 +563,7 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict,
         if rgb in UNPAINTED:
             bg, txt = "White", "Black"
         else:
-            bg, txt = match_bt_color(rgb, bt_colors, job_overrides), text_color_for(rgb)
+            bg, txt = label_colors(rgb, bt_colors, job_overrides)
         return {
             "size":         "small" if cable == "TJ21" else "med",
             "labelName":    label_name,
@@ -674,8 +700,7 @@ def _parse_block(ws, block_start: int, base: int, bt_colors: dict,
     # cell in the block; if the block has no color at all, default to white.
     extras = []
     o_rgb = block_rgb or "FFFFFF"
-    o_bg  = match_bt_color(o_rgb, bt_colors, job_overrides) if block_rgb else "White"
-    o_txt = text_color_for(o_rgb)                          if block_rgb else "Black"
+    o_bg, o_txt = label_colors(o_rgb, bt_colors, job_overrides) if block_rgb else ("White", "Black")
 
     def make_orphan(label_name, cable):
         return {
